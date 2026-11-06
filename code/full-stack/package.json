@@ -8,6 +8,12 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
+    "test:all": "node tests/run-all.cjs",
+    "test:unit": "vitest run tests/unit.test.ts tests/barcode.test.ts",
+    "test:integration": "vitest run tests/integration.test.ts tests/requests-api.test.ts",
+    "test:functional": "vitest run tests/functional.test.tsx",
+    "test:performance": "node tests/performance/browser.cjs",
+    "test:performance:unit": "vitest run tests/performance.test.ts",
     "test:system": "vitest run --config vitest.system.config.ts"
   },
   "dependencies": {
@@ -35,6 +41,7 @@
     "eslint-config-next": "16.1.6",
     "jest": "^25.1.0",
     "jest-environment-jsdom": "^30.3.0",
+    "playwright": "^1.65.0",
     "tailwindcss": "^4",
     "typescript": "^5",
     "vitest": "^4.1.11"

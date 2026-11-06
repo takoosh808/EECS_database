@@ -1,185 +1,113 @@
-// import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+import { POST as createRequest } from "../app/api/requests/route";
+import { POST as approveRequest } from "../app/api/requests/approve/route";
+import { POST as denyRequest } from "../app/api/requests/deny/route";
+import { POST as returnRequest } from "../app/api/requests/return/route";
+import pool from "../db/init/db_index";
+import { broadcastEvent } from "../app/api/sse/route";
 
-// import { POST as createRequest } from "../app/api/requests/route";
-// import { POST as approveRequest } from "../app/api/requests/approve/route";
-// import { POST as denyRequest } from "../app/api/requests/deny/route";
-// import { POST as returnRequest } from "../app/api/requests/return/route";
-// import pool from "../db/init/db_index";
-// import { broadcastEvent } from "../app/api/sse/route";
+vi.mock("../db/init/db_index", () => ({ default: { query: vi.fn() } }));
+vi.mock("../app/api/sse/route", () => ({ broadcastEvent: vi.fn() }));
 
-// vi.mock("../db/init/db_index", () => ({
-//   default: {
-//     query: vi.fn(),
-//   },
-// }));
+function makeRequest(body: Record<string, unknown>, authUser?: string) {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (authUser) headers.set("Cookie", `auth_user=${authUser}`);
+  return new NextRequest("http://localhost/api/requests", {
+    method: "POST", headers, body: JSON.stringify(body),
+  });
+}
 
-// vi.mock("../app/api/sse/route", () => ({
-//   broadcastEvent: vi.fn(),
-// }));
+beforeEach(() => vi.resetAllMocks());
 
-// function makeRequest(body: Record<string, unknown>, authUser?: string) {
-//   return {
-//     json: async () => body,
-//     cookies: {
-//       get: (name: string) => (name === "auth_user" ? { value: authUser ?? "" } : undefined),
-//     },
-//   } as any;
-// }
+describe("create request route", () => {
+  it("returns 400 when assetId is missing without querying the DB", async () => {
+    const response = await createRequest(makeRequest({}));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "assetId is required" });
+    expect(pool.query).not.toHaveBeenCalled();
+  });
 
-// describe("create request route", () => {
-//   beforeEach(() => {
-//     vi.clearAllMocks();
-//   });
+  it("stores a pending checkout with its reason, duration and due date", async () => {
+    vi.mocked(pool.query)
+      .mockResolvedValueOnce({ rows: [{ data_type: "uuid" }] } as never)
+      // The real INSERT has no RETURNING clause, so Postgres returns no rows.
+      .mockResolvedValueOnce({ rows: [] } as never);
+    const response = await createRequest(makeRequest({
+      assetId: "asset-456", requestReason: "Needed for instrumentation",
+      checkoutLength: "1 Month", dueDate: "2027-01-01",
+    }, "user-99"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true });
+    expect(pool.query).toHaveBeenNthCalledWith(2,
+      expect.stringContaining("VALUES ($1, $2, 'PENDING', $3, $4, $5)"),
+      ["asset-456", "user-99", "Needed for instrumentation", "1 Month", "2027-01-01"],
+    );
+    expect(pool.query).toHaveBeenCalledTimes(2);
+    expect(broadcastEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "REQUEST_CREATED" }));
+  });
+});
 
-//   it("returns 400 when assetId is missing", async () => {
-//     const response = await createRequest(makeRequest({}));
+const decisionBody = {
+  requestId: "req-1", checkout_id: "req-1", user_id: "user-99", finalMessage: "Reviewed",
+};
 
-//     expect(response.status).toBe(400);
-//     await expect(response.json()).resolves.toEqual({ error: "assetId is required" });
-//   });
+describe.each([
+  ["approve", approveRequest, "ACTIVE", "APPROVE"],
+  ["deny", denyRequest, "DENIED", "DENIED"],
+] as const)("%s request route", (_, handler, status, event) => {
+  it("rejects regular users before modifying any checkout", async () => {
+    vi.mocked(pool.query).mockResolvedValueOnce({ rows: [{ role: "user" }] } as never);
+    const response = await handler(makeRequest(decisionBody, "user-1"));
+    expect(response.status).toBe(403);
+    expect(pool.query).toHaveBeenCalledTimes(1);
+    expect(broadcastEvent).not.toHaveBeenCalled();
+  });
 
-//   it("creates a pending request and records the reason message", async () => {
-//     vi.mocked(pool.query)
-//       .mockResolvedValueOnce({ rows: [{ data_type: "uuid" }] } as any)
-//       .mockResolvedValueOnce({ rows: [{ id: "req-123" }] } as any)
-//       .mockResolvedValueOnce({ rows: [] } as any);
+  it("allows an admin to process a pending request and send a message", async () => {
+    vi.mocked(pool.query)
+      .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "PENDING" }] } as never)
+      .mockResolvedValueOnce({ rows: [] } as never)
+      .mockResolvedValueOnce({ rows: [] } as never);
+    const response = await handler(makeRequest(decisionBody, "admin-1"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true });
+    expect(pool.query).toHaveBeenNthCalledWith(3, expect.stringContaining("UPDATE asset_checkout"), [status, "req-1"]);
+    expect(pool.query).toHaveBeenNthCalledWith(4, expect.stringContaining("INSERT INTO asset_checkout_messages"), ["admin-1", "user-99", "Reviewed", "req-1"]);
+    expect(broadcastEvent).toHaveBeenCalledWith({ type: event, requestId: "req-1" });
+  });
 
-//     const response = await createRequest(
-//       makeRequest(
-//         {
-//           assetId: "asset-456",
-//           requesterName: "Jane Doe",
-//           lab: "Lab 3",
-//           reason: "Needed for instrumentation",
-//         },
-//         "user-99"
-//       )
-//     );
+  it("rejects an already processed request without updating it", async () => {
+    vi.mocked(pool.query)
+      .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "ACTIVE" }] } as never);
+    const response = await handler(makeRequest(decisionBody, "admin-1"));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Request already processed" });
+    expect(pool.query).toHaveBeenCalledTimes(2);
+    expect(broadcastEvent).not.toHaveBeenCalled();
+  });
+});
 
-//     expect(response.status).toBe(200);
-//     await expect(response.json()).resolves.toEqual({ success: true, id: "req-123" });
-//     expect(vi.mocked(pool.query)).toHaveBeenNthCalledWith(
-//       2,
-//       expect.stringContaining("INSERT INTO asset_checkout"),
-//       ["asset-456", "user-99"]
-//     );
-//     expect(vi.mocked(pool.query)).toHaveBeenNthCalledWith(
-//       3,
-//       expect.stringContaining("INSERT INTO asset_checkout_messages"),
-//       ["req-123", "Name: Jane Doe | Lab: Lab 3 | Reason: Needed for instrumentation"]
-//     );
-//     expect(vi.mocked(broadcastEvent)).toHaveBeenCalledWith({ type: "REQUEST_CREATED", requestId: "req-123" });
-//   });
-// });
+// These acceptance checks intentionally expose the current return route bug:
+// it contains checkout-creation code rather than return processing.
+describe("return request route", () => {
+  it("rejects a regular user attempting an admin return operation", async () => {
+    vi.mocked(pool.query).mockResolvedValue({ rows: [{ role: "user" }] } as never);
+    const response = await returnRequest(makeRequest(decisionBody, "user-1"));
+    expect(response.status).toBe(403);
+    expect(broadcastEvent).not.toHaveBeenCalled();
+  });
 
-// describe("approve request route", () => {
-//   beforeEach(() => {
-//     vi.clearAllMocks();
-//   });
-
-//   it("rejects non-admin users", async () => {
-//     vi.mocked(pool.query).mockResolvedValueOnce({ rows: [] } as any);
-
-//     const response = await approveRequest(makeRequest({ id: "req-1" }, "user-1"));
-
-//     expect(response.status).toBe(403);
-//     await expect(response.json()).resolves.toEqual({ error: "Unauthorized: Admin access required" });
-//   });
-
-//   it("updates a pending request to ACTIVE", async () => {
-//     vi.mocked(pool.query)
-//       .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as any)
-//       .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "PENDING" }] } as any)
-//       .mockResolvedValueOnce({ rows: [] } as any);
-
-//     const response = await approveRequest(makeRequest({ id: "req-1" }, "admin-1"));
-
-//     expect(response.status).toBe(200);
-//     await expect(response.json()).resolves.toEqual({ success: true });
-//     expect(vi.mocked(pool.query)).toHaveBeenNthCalledWith(
-//       3,
-//       expect.stringContaining("UPDATE asset_checkout"),
-//       ["ACTIVE", "req-1"]
-//     );
-//     expect(vi.mocked(broadcastEvent)).toHaveBeenCalledWith({ type: "APPROVE", requestId: "req-1" });
-//   });
-
-//   it("rejects requests that are already processed", async () => {
-//     vi.mocked(pool.query)
-//       .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as any)
-//       .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "ACTIVE" }] } as any);
-
-//     const response = await approveRequest(makeRequest({ id: "req-1" }, "admin-1"));
-
-//     expect(response.status).toBe(400);
-//     await expect(response.json()).resolves.toEqual({ error: "Request already processed" });
-//   });
-// });
-
-// describe("deny request route", () => {
-//   beforeEach(() => {
-//     vi.clearAllMocks();
-//   });
-
-//   it("updates a pending request to DENIED", async () => {
-//     vi.mocked(pool.query)
-//       .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as any)
-//       .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "PENDING" }] } as any)
-//       .mockResolvedValueOnce({ rows: [] } as any);
-
-//     const response = await denyRequest(makeRequest({ id: "req-2" }, "admin-1"));
-
-//     expect(response.status).toBe(200);
-//     await expect(response.json()).resolves.toEqual({ success: true });
-//     expect(vi.mocked(pool.query)).toHaveBeenNthCalledWith(
-//       3,
-//       expect.stringContaining("UPDATE asset_checkout"),
-//       ["DENIED", "req-2"]
-//     );
-//     expect(vi.mocked(broadcastEvent)).toHaveBeenCalledWith({ type: "DENIED", requestId: "req-2" });
-//   });
-// });
-
-// describe("return request route", () => {
-//   beforeEach(() => {
-//     vi.clearAllMocks();
-//   });
-
-//   it("rejects non-admin users", async () => {
-//     vi.mocked(pool.query).mockResolvedValueOnce({ rows: [] } as any);
-
-//     const response = await returnRequest(makeRequest({ id: "req-3" }, "user-1"));
-
-//     expect(response.status).toBe(403);
-//     await expect(response.json()).resolves.toEqual({ error: "Unauthorized: Admin access required" });
-//   });
-
-//   it("marks a valid request as RETURNED", async () => {
-//     vi.mocked(pool.query)
-//       .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as any)
-//       .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "ACTIVE" }] } as any)
-//       .mockResolvedValueOnce({ rows: [] } as any);
-
-//     const response = await returnRequest(makeRequest({ id: "req-3" }, "admin-1"));
-
-//     expect(response.status).toBe(200);
-//     await expect(response.json()).resolves.toEqual({ success: true });
-//     expect(vi.mocked(pool.query)).toHaveBeenNthCalledWith(
-//       3,
-//       expect.stringContaining("UPDATE asset_checkout"),
-//       ["RETURNED", "req-3"]
-//     );
-//     expect(vi.mocked(broadcastEvent)).toHaveBeenCalledWith({ type: "RETURNED", requestId: "req-3" });
-//   });
-
-//   it("rejects an already returned request", async () => {
-//     vi.mocked(pool.query)
-//       .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as any)
-//       .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "RETURNED" }] } as any);
-
-//     const response = await returnRequest(makeRequest({ id: "req-3" }, "admin-1"));
-
-//     expect(response.status).toBe(400);
-//     await expect(response.json()).resolves.toEqual({ error: "Request already processed" });
-//   });
-// });
+  it("allows an admin to mark a checkout RETURNED", async () => {
+    vi.mocked(pool.query)
+      .mockResolvedValueOnce({ rows: [{ role: "admin" }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ checkout_status: "ACTIVE" }] } as never)
+      .mockResolvedValue({ rows: [] } as never);
+    const response = await returnRequest(makeRequest(decisionBody, "admin-1"));
+    expect(response.status).toBe(200);
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining("UPDATE asset_checkout"), ["RETURNED", "req-1"]);
+    expect(broadcastEvent).toHaveBeenCalledWith({ type: "RETURNED", requestId: "req-1" });
+  });
+});

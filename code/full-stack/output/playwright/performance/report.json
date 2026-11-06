@@ -1,0 +1,73 @@
+{
+  "timestamp": "2026-11-06T02:31:57.209Z",
+  "base": "http://localhost:3000",
+  "browser": "158.0.8127.18",
+  "buildLabel": "unspecified (development timings include dev overhead)",
+  "viewport": "1440x900",
+  "budgets": {
+    "loadMedianMs": 5000,
+    "searchP95Ms": 200
+  },
+  "results": [
+    {
+      "source": "live API + database",
+      "assets": 15,
+      "loadSamples": 3,
+      "firstLoadMs": 626.2,
+      "loadMedianMs": 263.4,
+      "loadMaxMs": 626.2,
+      "apiMedianMs": 30.5,
+      "searchSamples": 0,
+      "searchMedianMs": null,
+      "searchP95Ms": null,
+      "longTaskMaxTotalMs": 127,
+      "domNodes": 251
+    },
+    {
+      "source": "supplied browser fixture (DB excluded)",
+      "assets": 100,
+      "loadSamples": 3,
+      "firstLoadMs": 479.2,
+      "loadMedianMs": 329.7,
+      "loadMaxMs": 479.2,
+      "apiMedianMs": null,
+      "searchSamples": 20,
+      "searchMedianMs": 20.9,
+      "searchP95Ms": 88.5,
+      "longTaskMaxTotalMs": 92,
+      "domNodes": 1186
+    },
+    {
+      "source": "supplied browser fixture (DB excluded)",
+      "assets": 1000,
+      "loadSamples": 3,
+      "firstLoadMs": 887.3,
+      "loadMedianMs": 699.6,
+      "loadMaxMs": 887.3,
+      "apiMedianMs": null,
+      "searchSamples": 20,
+      "searchMedianMs": 31.9,
+      "searchP95Ms": 375,
+      "longTaskMaxTotalMs": 353,
+      "domNodes": 11086
+    },
+    {
+      "source": "supplied browser fixture (DB excluded)",
+      "assets": 5000,
+      "loadSamples": 3,
+      "firstLoadMs": 2131.1,
+      "loadMedianMs": 2523.9,
+      "loadMaxMs": 2584.1,
+      "apiMedianMs": null,
+      "searchSamples": 20,
+      "searchMedianMs": 78.8,
+      "searchP95Ms": 1378.8,
+      "longTaskMaxTotalMs": 763,
+      "domNodes": 55086
+    }
+  ],
+  "failures": [
+    "1000 assets: search p95 375ms exceeds 200ms",
+    "5000 assets: search p95 1378.8ms exceeds 200ms"
+  ]
+}

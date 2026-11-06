@@ -1,186 +1,99 @@
-// import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import "dotenv/config";
 
-// // Runs against a live stack (web-system-test + db-system-test) started via
-// // `docker compose --profile system-test`. No mocks: exercises real HTTP + Postgres.
-// const BASE_URL = process.env.SYSTEM_TEST_BASE_URL ?? "http://localhost:3000";
-// const ADMIN_EMAIL = "admin@wsu.edu";
-// const ADMIN_PASSWORD = "admin123";
+// Live HTTP tests. Uses SYSTEM_TEST_EMAIL/PASSWORD for an existing admin.
+// Creates uniquely named test assets/checkouts; run against a test database.
+const base = process.env.SYSTEM_TEST_BASE_URL ?? "http://localhost:3000";
+let adminCookie: string;
+let adminId: string;
+type Checkout = { checkout_id: string; asset: string; user_id?: string; checkout_status: string };
 
-// type JsonRecord = Record<string, unknown>;
+async function call(path: string, body?: unknown, cookie?: string) {
+  const headers = new Headers();
+  if (cookie) headers.set("Cookie", cookie);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  return fetch(new URL(path, base), {
+    method: body === undefined ? "GET" : "POST", headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000), redirect: "manual",
+  });
+}
 
-// function randomSuffix(): string {
-//   return Math.random().toString(36).slice(2, 10);
-// }
+async function expectStatus(response: Response, status: number, action: string) {
+  expect(response.status, `${action}: expected HTTP ${status}, received ${response.status}`).toBe(status);
+}
 
-// async function waitForHealth(): Promise<void> {
-//   const deadline = Date.now() + 60_000;
-//   let lastError = "unknown";
+async function list(path: string): Promise<Checkout[]> {
+  const response = await call(path, undefined, adminCookie);
+  await expectStatus(response, 200, `Read ${path}`);
+  const rows = await response.json();
+  expect(Array.isArray(rows)).toBe(true);
+  return rows;
+}
 
-//   while (Date.now() < deadline) {
-//     try {
-//       // No dedicated /health route is wired into the app router, so use a
-//       // real DB-backed API route to confirm the app + Postgres are ready.
-//       const response = await fetch(`${BASE_URL}/api/assets/get`);
-//       if (response.ok) {
-//         return;
-//       }
-//       lastError = `status ${response.status}: ${await response.text()}`;
-//     } catch (error) {
-//       lastError = error instanceof Error ? error.message : String(error);
-//     }
-//     await new Promise((resolve) => setTimeout(resolve, 1000));
-//   }
+async function createPending() {
+  const assetId = crypto.randomUUID();
+  const name = `System Test Asset ${assetId}`;
+  const assetResponse = await call("/api/assets/edit/add", {
+    asset_id: assetId, name, serial_number: `SYS-${assetId}`, category_ids: [],
+    location: "System Test Lab",
+  }, adminCookie);
+  await expectStatus(assetResponse, 201, "Create test asset as admin");
+  const response = await call("/api/requests", {
+    assetId, requestReason: "System lifecycle test", checkoutLength: "1 Month",
+    dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+  }, adminCookie);
+  await expectStatus(response, 200, "Create checkout request");
+  expect(await response.json()).toMatchObject({ success: true });
+  // Discover the persisted checkout via its unique asset name. The current
+  // create endpoint does not return a checkout ID; do not fabricate one.
+  const matches = (await list("/api/requests")).filter(row => row.asset === name && row.user_id === adminId);
+  expect(matches, "New checkout must be persisted as PENDING").toHaveLength(1);
+  expect(matches[0].checkout_status).toBe("PENDING");
+  expect(matches[0].checkout_id).toEqual(expect.any(String));
+  return matches[0].checkout_id;
+}
 
-//   throw new Error(`App/DB never became healthy: ${lastError}`);
-// }
+function decision(checkoutId: string) {
+  return { requestId: checkoutId, checkout_id: checkoutId, user_id: adminId, finalMessage: "System test decision" };
+}
 
-// function extractCookie(response: Response): string {
-//   const setCookie = response.headers.get("set-cookie");
-//   if (!setCookie) {
-//     throw new Error("Login response did not set a cookie");
-//   }
-//   return setCookie.split(";")[0];
-// }
+describe("full asset request lifecycle (system test)", () => {
+  beforeAll(async () => {
+    const email = process.env.SYSTEM_TEST_EMAIL;
+    const password = process.env.SYSTEM_TEST_PASSWORD;
+    if (!email || !password) throw new Error("Set SYSTEM_TEST_EMAIL and SYSTEM_TEST_PASSWORD for an admin test account.");
+    // Login itself verifies server and DB readiness; do not poll a protected
+    // inventory endpoint anonymously and mistake HTTP 401 for downtime.
+    const response = await call("/api/users/login", { email, password });
+    await expectStatus(response, 200, "Login for lifecycle tests");
+    const session = response.headers.getSetCookie().find(cookie => cookie.startsWith("auth_user="));
+    expect(session, "Login must issue a session cookie").toBeTruthy();
+    adminCookie = session!.split(";")[0];
+    const profileResponse = await call("/api/users/me", undefined, adminCookie);
+    await expectStatus(profileResponse, 200, "Verify authenticated session");
+    const profile = await profileResponse.json();
+    expect(profile.role, "Lifecycle fixtures require an admin account").toBe("admin");
+    adminId = profile.id;
+    expect(adminId).toEqual(expect.any(String));
+  });
 
-// async function loginAsAdmin(): Promise<string> {
-//   const response = await fetch(`${BASE_URL}/api/users/login`, {
-//     method: "POST",
-//     headers: { "Content-Type": "application/json" },
-//     body: JSON.stringify({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD }),
-//   });
-//   expect(response.status).toBe(200);
-//   return extractCookie(response);
-// }
+  it.each(["approve", "deny", "return"])("rejects %s with an unknown account", async action => {
+    const response = await call(`/api/requests/${action}`, decision(crypto.randomUUID()), `auth_user=${crypto.randomUUID()}`);
+    await expectStatus(response, 403, `Deny unauthorized ${action}`);
+  });
 
-// async function createLab(name: string): Promise<string> {
-//   const response = await fetch(`${BASE_URL}/api/labs/create`, {
-//     method: "POST",
-//     headers: { "Content-Type": "application/json" },
-//     body: JSON.stringify({ name }),
-//   });
-//   expect(response.status).toBe(200);
-//   const body = (await response.json()) as { id: string };
-//   return body.id;
-// }
+  it("creates, approves, and returns a request end to end", async () => {
+    const id = await createPending();
+    await expectStatus(await call("/api/requests/approve", decision(id), adminCookie), 200, "Approve pending checkout");
+    expect((await list("/api/requests/active")).find(row => row.checkout_id === id)?.checkout_status).toBe("ACTIVE");
+    await expectStatus(await call("/api/requests/return", { checkout_id: id }, adminCookie), 200, "Return active checkout as admin");
+    expect((await list("/api/requests/inactive")).find(row => row.checkout_id === id)?.checkout_status).toBe("RETURNED");
+  });
 
-// async function createCategory(name: string): Promise<string> {
-//   const response = await fetch(`${BASE_URL}/api/categories/create`, {
-//     method: "POST",
-//     headers: { "Content-Type": "application/json" },
-//     body: JSON.stringify({ name }),
-//   });
-//   expect(response.status).toBe(200);
-//   const body = (await response.json()) as { id: string };
-//   return body.id;
-// }
-
-// async function createAsset(categoryId: string, labId: string): Promise<string> {
-//   const assetId = crypto.randomUUID();
-//   const response = await fetch(`${BASE_URL}/api/assets/edit/add`, {
-//     method: "POST",
-//     headers: { "Content-Type": "application/json" },
-//     body: JSON.stringify({
-//       id: assetId,
-//       name: `System Test Asset ${randomSuffix()}`,
-//       category_id: categoryId,
-//       lab_id: labId,
-//       serial_number: `SYS-${randomSuffix()}`,
-//     }),
-//   });
-//   expect(response.status).toBe(200);
-//   return assetId;
-// }
-
-// async function createRequest(assetId: string): Promise<string> {
-//   const response = await fetch(`${BASE_URL}/api/requests`, {
-//     method: "POST",
-//     headers: { "Content-Type": "application/json" },
-//     body: JSON.stringify({
-//       assetId,
-//       requesterName: "System Tester",
-//       lab: "System Test Lab",
-//       reason: "Full lifecycle system test",
-//     }),
-//   });
-//   expect(response.status).toBe(200);
-//   const body = (await response.json()) as { success: boolean; id: string };
-//   expect(body.success).toBe(true);
-//   return body.id;
-// }
-
-// async function getRequestsByStatusEndpoint(path: string): Promise<JsonRecord[]> {
-//   const response = await fetch(`${BASE_URL}${path}`);
-//   expect(response.status).toBe(200);
-//   return (await response.json()) as JsonRecord[];
-// }
-
-// describe("full asset request lifecycle (system test)", () => {
-//   let adminCookie: string;
-//   let categoryId: string;
-//   let labId: string;
-
-//   beforeAll(async () => {
-//     await waitForHealth();
-//     adminCookie = await loginAsAdmin();
-//     labId = await createLab(`System Test Lab ${randomSuffix()}`);
-//     categoryId = await createCategory(`System Test Category ${randomSuffix()}`);
-//   });
-
-//   it("rejects approve/deny/return from a non-admin cookie", async () => {
-//     const assetId = await createAsset(categoryId, labId);
-//     const requestId = await createRequest(assetId);
-
-//     const response = await fetch(`${BASE_URL}/api/requests/approve`, {
-//       method: "POST",
-//       headers: { "Content-Type": "application/json", Cookie: "auth_user=not-a-real-user" },
-//       body: JSON.stringify({ id: requestId }),
-//     });
-
-//     expect(response.status).toBe(403);
-//   });
-
-//   it("creates, approves, and returns a request end to end", async () => {
-//     const assetId = await createAsset(categoryId, labId);
-//     const requestId = await createRequest(assetId);
-
-//     const pending = await getRequestsByStatusEndpoint("/api/requests");
-//     expect(pending.some((row) => row.id === requestId)).toBe(true);
-
-//     const approveResponse = await fetch(`${BASE_URL}/api/requests/approve`, {
-//       method: "POST",
-//       headers: { "Content-Type": "application/json", Cookie: adminCookie },
-//       body: JSON.stringify({ id: requestId }),
-//     });
-//     expect(approveResponse.status).toBe(200);
-
-//     const active = await getRequestsByStatusEndpoint("/api/requests/active");
-//     expect(active.some((row) => row.id === requestId)).toBe(true);
-
-//     const returnResponse = await fetch(`${BASE_URL}/api/requests/return`, {
-//       method: "POST",
-//       headers: { "Content-Type": "application/json", Cookie: adminCookie },
-//       body: JSON.stringify({ id: requestId }),
-//     });
-//     expect(returnResponse.status).toBe(200);
-
-//     const inactive = await getRequestsByStatusEndpoint("/api/requests/inactive");
-//     const returned = inactive.find((row) => row.id === requestId);
-//     expect(returned?.checkout_status).toBe("RETURNED");
-//   });
-
-//   it("creates and denies a request end to end", async () => {
-//     const assetId = await createAsset(categoryId, labId);
-//     const requestId = await createRequest(assetId);
-
-//     const denyResponse = await fetch(`${BASE_URL}/api/requests/deny`, {
-//       method: "POST",
-//       headers: { "Content-Type": "application/json", Cookie: adminCookie },
-//       body: JSON.stringify({ id: requestId }),
-//     });
-//     expect(denyResponse.status).toBe(200);
-
-//     const inactive = await getRequestsByStatusEndpoint("/api/requests/inactive");
-//     const denied = inactive.find((row) => row.id === requestId);
-//     expect(denied?.checkout_status).toBe("DENIED");
-//   });
-// });
+  it("creates and denies a request end to end", async () => {
+    const id = await createPending();
+    await expectStatus(await call("/api/requests/deny", decision(id), adminCookie), 200, "Deny pending checkout");
+    expect((await list("/api/requests/inactive")).find(row => row.checkout_id === id)?.checkout_status).toBe("DENIED");
+  });
+});
